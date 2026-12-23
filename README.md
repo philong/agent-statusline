@@ -26,6 +26,12 @@ Written for Linux with GNU coreutils.
    cp claude/statusline.sh ~/.claude/statusline.sh
    ```
 
+   To get updates with `git pull`, symlink instead. Keep the clone where it is, or the link breaks:
+
+   ```sh
+   ln -sf "$PWD/claude/statusline.sh" ~/.claude/statusline.sh
+   ```
+
 2. Add this to `~/.claude/settings.json`:
 
    ```json
@@ -44,6 +50,12 @@ Written for Linux with GNU coreutils.
    ```sh
    cp antigravity-cli/*.sh ~/.gemini/antigravity-cli/
    chmod +x ~/.gemini/antigravity-cli/{statusline,title}.sh
+   ```
+
+   To get updates with `git pull`, symlink instead. Keep the clone where it is, or the link breaks:
+
+   ```sh
+   ln -sf "$PWD"/antigravity-cli/*.sh ~/.gemini/antigravity-cli/
    ```
 
 2. Add this to `~/.gemini/antigravity-cli/settings.json`:
