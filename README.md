@@ -68,8 +68,7 @@ Written for Linux with GNU coreutils.
      },
      "title": {
        "type": "command",
-       "command": "~/.gemini/antigravity-cli/title.sh",
-       "enabled": true
+       "command": "~/.gemini/antigravity-cli/title.sh"
      }
    }
    ```
