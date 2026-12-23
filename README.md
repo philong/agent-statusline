@@ -1,6 +1,6 @@
 # agent-statusline
 
-Status line scripts for [Claude Code](https://code.claude.com/docs/en/statusline) and Antigravity CLI (`agy`).
+Status line scripts for [Claude Code](https://code.claude.com/docs/en/statusline) and [Antigravity CLI](https://antigravity.google/docs/cli/statusline/) (`agy`).
 
 | Script | Shows |
 | --- | --- |
