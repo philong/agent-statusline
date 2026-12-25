@@ -2,7 +2,7 @@
 # Antigravity CLI (agy) dynamic terminal window/tab title.
 # Plain text single line only (agy strips ANSI/control characters).
 
-input=$(cat)
+IFS= read -r -d '' input || true
 [ -z "$input" ] && exit 0
 
 readarray -t f < <(printf '%s' "$input" | jq -r '
@@ -23,7 +23,11 @@ confirm="${f[2]}"
 title="${f[3]}"
 
 dir="agy"
-[ -n "$cwd" ] && dir=$(basename "$cwd")
+if [ -n "$cwd" ]; then
+  dir="${cwd%/}"
+  dir="${dir##*/}"
+  [ -z "$dir" ] && dir="/"
+fi
 
 # Material Design Nerd Font glyphs (U+F0xxx): avoid DejaVu Sans PUA collisions
 # in GTK window/tab titles (Ubuntu Sans falls back cleanly to Monaspace NF).

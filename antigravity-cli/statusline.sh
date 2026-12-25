@@ -4,7 +4,7 @@
 
 export LC_NUMERIC=C
 export LC_TIME=C
-input=$(cat)
+IFS= read -r -d '' input || true
 [ -z "$input" ] && exit 0
 
 # Standard ANSI indices only: terminal themes remap these to fit their
@@ -40,72 +40,58 @@ ICON_BG=''
 ICON_ART=''
 ICON_QUEUE=''
 
-to_int() {
-  case "$1" in ''|*[!0-9.-]*) return ;; esac
-  printf '%.0f' "$1" 2>/dev/null
-}
+BARS=('░░░░' '█░░░' '██░░' '███░' '████')
 
 color_for_pct() {
-  if   [ "$1" -ge 80 ] 2>/dev/null; then printf '%s' "$RED"
-  elif [ "$1" -ge 50 ] 2>/dev/null; then printf '%s' "$YELLOW"
-  else printf '%s' "$GREEN"
+  if   [ "$1" -ge 80 ] 2>/dev/null; then _col="$RED"
+  elif [ "$1" -ge 50 ] 2>/dev/null; then _col="$YELLOW"
+  else _col="$GREEN"
   fi
 }
 
 color_for_effort() {
   case "$1" in
-    low)         printf '%s' "$AMBER" ;;
-    medium)      printf '%s' "$GREEN" ;;
-    high)        printf '%s' "$INDIGO" ;;
-    xhigh|extra) printf '%s' "$VIOLET" ;;
-    max)         printf '%s' "$MAGENTA" ;;
+    low)         _ecol="$AMBER" ;;
+    medium)      _ecol="$GREEN" ;;
+    high)        _ecol="$INDIGO" ;;
+    xhigh|extra) _ecol="$VIOLET" ;;
+    max)         _ecol="$MAGENTA" ;;
+    *)           _ecol="" ;;
   esac
 }
 
 bar_for_pct() {
-  awk -v p="$1" 'BEGIN{
-    n=4;
-    filled=int((p+0)/100*n + 0.5);
-    if (filled>n) filled=n;
-    if (filled<0) filled=0;
-    s="";
-    for(i=0;i<filled;i++) s=s "\xe2\x96\x88";
-    for(i=filled;i<n;i++) s=s "\xe2\x96\x91";
-    print s;
-  }'
+  local p="$1" filled
+  filled=$(( (p * 4 + 50) / 100 ))
+  [ "$filled" -gt 4 ] && filled=4
+  [ "$filled" -lt 0 ] && filled=0
+  _bar="${BARS[$filled]}"
 }
 
 # Epoch seconds -> "15:10" when it lands today, "Fri 04:00" within the coming
-# week, "Sep 19 04:00" beyond.
+# week, "Sep 19 04:00" beyond. Pure Bash printf %(...)T (no date forks).
 fmt_reset() {
-  local ts="$1" now
+  local ts="$1" ts_day now_day
+  _reset_at=""
   case "$ts" in ''|*[!0-9]*) return ;; esac
 
-  d() { date -d "@$1" "+$2" 2>/dev/null || date -r "$1" "+$2" 2>/dev/null; }
-
-  now=$(date +%s)
-  if [ "$(d "$ts" %Y%m%d)" = "$(d "$now" %Y%m%d)" ]; then
-    d "$ts" %H:%M
-  elif [ $((ts - now)) -lt 518400 ]; then
-    d "$ts" '%a %H:%M'
+  printf -v ts_day '%(%Y%m%d)T' "$ts"
+  printf -v now_day '%(%Y%m%d)T' "$NOW"
+  if [ "$ts_day" = "$now_day" ]; then
+    printf -v _reset_at '%(%H:%M)T' "$ts"
+  elif [ $((ts - NOW)) -lt 518400 ]; then
+    printf -v _reset_at '%(%a %H:%M)T' "$ts"
   else
-    d "$ts" '%b %-d %H:%M'
+    printf -v _reset_at '%(%b %-d %H:%M)T' "$ts"
   fi
 }
 
-# Token count -> "1M", "200k". Non-numeric yields nothing.
-fmt_tokens() {
-  case "$1" in ''|*[!0-9]*) return ;; esac
-  awk -v n="$1" 'BEGIN{
-    if (n>=1000000) { v=n/1000000; u="M" } else if (n>=1000) { v=n/1000; u="k" } else { v=n; u="" }
-    s=sprintf("%.1f", v); sub(/\.0$/, "", s); printf "%s%s", s, u;
-  }'
-}
-
-# Parse ISO-8601 or epoch string to epoch seconds; fallback to now + offset.
+# Parse ISO-8601 (pre-parsed by jq when UTC) or epoch string to epoch seconds;
+# fallback to date -d for non-UTC offsets, then now + offset.
 parse_reset_ts() {
-  local iso="$1" secs="$2" ts=""
-  if [ -n "$iso" ]; then
+  local iso="$1" secs="$2" ep="$3" ts="$3"
+  _reset_ts=""
+  if [ -z "$ts" ] && [ -n "$iso" ]; then
     case "$iso" in
       *[!0-9]*) ts=$(date -d "$iso" +%s 2>/dev/null || true) ;;
       *) ts="$iso" ;;
@@ -113,56 +99,131 @@ parse_reset_ts() {
   fi
   if [ -z "$ts" ] && [ -n "$secs" ]; then
     case "$secs" in ''|*[!0-9]*) ;; *)
-      [ "$secs" -gt 0 ] && ts=$(( $(date +%s) + secs )) ;;
+      [ "$secs" -gt 0 ] && ts=$(( NOW + secs )) ;;
     esac
   fi
-  printf '%s' "$ts"
+  _reset_ts="$ts"
 }
 
-# Single jq pass for all scalar fields (one line per field; empty stays empty).
-readarray -t f < <(printf '%s' "$input" | jq -r '
+printf -v NOW '%(%s)T' -1
+
+# Read agy settings once (pure Bash, 0 forks) and pass into the single jq call.
+settings_raw=""
+settings_file="${AGY_SETTINGS_FILE:-${HOME}/.gemini/antigravity-cli/settings.json}"
+if [ -r "$settings_file" ]; then
+  IFS= read -r -d '' settings_raw < "$settings_file" || true
+fi
+
+# Single jq pass for all scalar fields, settings flags, formatted metrics, and
+# quota buckets (replaces 3 jq calls + 5 awk calls).
+readarray -t f < <(printf '%s' "$input" | jq -r --arg cfg_raw "$settings_raw" '
   def clean: tostring | gsub("[\r\n]"; " ");
-  [
-    (.workspace.current_dir // .cwd // ""),
-    (.vcs.type // ""),
-    (.vcs.branch // ""),
-    (if (.vcs | type) == "object" and (.vcs | has("dirty")) then .vcs.dirty else "" end),
-    (.model.display_name // .model.id // ""),
-    (.model.effort // ""),
-    (.context_window.used_percentage // ""),
-    (.exceeds_200k_tokens // false),
-    (if (.context_window.current_usage | type) == "object"
+  def round_int:
+    if (type == "number") then (if . >= 0 then (. + 0.5 | floor) else (. - 0.5 | ceil) end)
+    elif (type == "string" and test("^-?[0-9]+(\\.[0-9]+)?$")) then (tonumber | if . >= 0 then (. + 0.5 | floor) else (. - 0.5 | ceil) end)
+    else "" end;
+  def fmt_tok:
+    if (type == "number") then
+      (if . >= 1000000 then {v: (. / 1000000), u: "M"}
+       elif . >= 1000 then {v: (. / 1000), u: "k"}
+       else {v: ., u: ""} end)
+      | (((.v * 10 + 0.5) | floor) / 10 | tostring | sub("\\.0$"; "")) + .u
+    else "" end;
+  def fmt_cost:
+    (if (type == "string" and test("^[0-9.]+$")) then tonumber else . end)
+    | if (type == "number" and . > 0) then
+        if . < 0.01 then
+          (((. * 1000 + 0.5) | floor) | tostring) as $d
+          | "$0." + ("000"[0:(3 - ($d | length))]) + $d
+        else
+          (((. * 100 + 0.5) | floor) | tostring) as $d
+          | if ($d | length) <= 2 then "$0." + ("00"[0:(2 - ($d | length))]) + $d
+            else "$" + $d[0:($d | length - 2)] + "." + $d[($d | length - 2):] end
+        end
+      else "" end;
+  def parse_iso:
+    if (type == "string" and length > 0) then
+      if test("^[0-9]+$") then .
+      else ((sub("\\.[0-9]+"; "") | fromdateiso8601?) // "") end
+    elif (type == "number") then (floor | tostring)
+    else "" end;
+
+  ($cfg_raw | fromjson? // {}) as $cfg
+  | ($cfg.usageIndicators | if type == "array" then . else [] end) as $ui
+  | (.model.display_name // .model.id // "") as $raw_model
+  | ($raw_model | sub(" \\((low|medium|high|xhigh|extra|max)\\)$"; ""; "i")) as $m
+  | (if (.context_window.current_usage | type) == "object"
      then (.context_window.current_usage.input_tokens // 0)
         + (.context_window.current_usage.cache_creation_input_tokens // 0)
         + (.context_window.current_usage.cache_read_input_tokens // 0)
-     else "" end),
-    (if (.context_window.current_usage | type) == "object"
-     then (.context_window.current_usage.input_tokens // 0)
-        + (.context_window.current_usage.cache_creation_input_tokens // 0)
-        + (.context_window.current_usage.cache_read_input_tokens // 0)
-        + (.context_window.current_usage.output_tokens // 0)
-     else "" end),
-    (if (.context_window.current_usage | type) == "object"
+     else null end) as $ctx_in
+  | (if $ctx_in != null
+     then $ctx_in + (.context_window.current_usage.output_tokens // 0)
+     else null end) as $ctx_tot
+  | (if $ctx_in != null
      then (.context_window.current_usage.cache_read_input_tokens // 0)
-     else "" end),
-    (.agent_state // ""),
-    (.cycle_mode // ""),
-    (if (.sandbox | type) == "object" and (.sandbox | has("enabled")) then .sandbox.enabled else "" end),
-    (.vim.mode // ""),
-    (if (.subagents | type) == "array"
-     then ([.subagents[] | select(.status == "running")] | length)
-     else 0 end),
-    (.task_count // 0),
-    (.artifact_count // 0),
-    (.pending_input_count // 0),
-    (.tool_confirmation_pending // false),
-    (.cost.total_usd // ""),
-    (.cost.estimated // false),
-    (.terminal_width // 0)
-  ] | .[] | clean
+     else null end) as $cache_read
+  | (
+      [
+        (.workspace.current_dir // .cwd // ""),
+        (.vcs.type // ""),
+        (.vcs.branch // ""),
+        (if (.vcs | type) == "object" and (.vcs | has("dirty")) then .vcs.dirty else "" end),
+        $raw_model,
+        (.model.effort // ""),
+        (.context_window.used_percentage | round_int),
+        (.exceeds_200k_tokens // false),
+        ($ctx_tot | fmt_tok),
+        (if ($ctx_in != null and $ctx_in > 0 and $cache_read != null and $cache_read > 0)
+         then (($cache_read / $ctx_in * 100) | round_int) else "" end),
+        (.agent_state // ""),
+        (.cycle_mode // ""),
+        (if (.sandbox | type) == "object" and (.sandbox | has("enabled")) then .sandbox.enabled else "" end),
+        (.vim.mode // ""),
+        (if (.subagents | type) == "array"
+         then ([.subagents[] | select(.status == "running")] | length)
+         else 0 end),
+        (.task_count // 0),
+        (.artifact_count // 0),
+        (.pending_input_count // 0),
+        (.tool_confirmation_pending // false),
+        (.cost.total_usd | fmt_cost),
+        (.cost.estimated // false),
+        (.terminal_width // 0),
+        ($cfg.statusLine.stack_with_default == true),
+        ($ui | index("context") != null),
+        ($ui | index("quota") != null),
+        ($ui | index("reset") != null)
+      ] | .[] | clean
+    ),
+    (
+      (.quota // {}) | to_entries
+      | map(select((.value | type) == "object" and (.value.disabled != true)))
+      | map({
+          k: .key,
+          amt: (.value.remaining_amount // ""),
+          rt: (.value.reset_time // ""),
+          rt_ep: (.value.reset_time | parse_iso),
+          rs: (.value.reset_in_seconds // 0),
+          weekly: ((.key | test("week|7d"; "i")) or ((.value.reset_in_seconds // 0) > 86400)),
+          used: (if (.value.remaining_fraction | type) == "number"
+                 then (((1 - .value.remaining_fraction) * 100 + 0.5) | floor | if . < 0 then 0 elif . > 100 then 100 else . end)
+                 else -1 end)
+        })
+      | if length > 2 then
+          ($m | ascii_downcase) as $ml
+          | (map(select(.weekly or ((.k | ascii_downcase | split("-")[0]) as $p | ($p != "") and ($ml | contains($p)))))) as $matched
+          | (if ($matched | length) > 0 then $matched else . end)
+          | sort_by([.weekly, (-.used)]) | .[0:2]
+        else
+          sort_by([.weekly, .k])
+        end
+      | .[]
+      | "\(.k)\u001f\(if .weekly then 1 else 0 end)\u001f\(.used)\u001f\(.amt)\u001f\(.rt)\u001f\(.rs)\u001f\(.rt_ep)"
+    )
 ' 2>/dev/null)
 
-[ "${#f[@]}" -lt 23 ] && exit 0
+[ "${#f[@]}" -lt 26 ] && exit 0
 
 cwd="${f[0]}"
 vcs_type="${f[1]}"
@@ -170,25 +231,24 @@ vcs_branch="${f[2]}"
 vcs_dirty="${f[3]}"
 model="${f[4]}"
 effort="${f[5]}"
-used_pct="${f[6]}"
+ctx_pct="${f[6]}"
 exceeds="${f[7]}"
-ctx_in_raw="${f[8]}"
-ctx_total_raw="${f[9]}"
-cache_read_raw="${f[10]}"
-agent_state="${f[11]}"
-cycle_mode="${f[12]}"
-sandbox_enabled="${f[13]}"
-vim_mode="${f[14]}"
-subagents_running="${f[15]}"
-task_count="${f[16]}"
-artifact_count="${f[17]}"
-pending_inputs="${f[18]}"
-confirm_pending="${f[19]}"
-cost_usd="${f[20]}"
-cost_estimated="${f[21]}"
-term_width="${f[22]}"
+ctx_used="${f[8]}"
+cache_hit="${f[9]}"
+agent_state="${f[10]}"
+cycle_mode="${f[11]}"
+sandbox_enabled="${f[12]}"
+vim_mode="${f[13]}"
+subagents_running="${f[14]}"
+task_count="${f[15]}"
+artifact_count="${f[16]}"
+pending_inputs="${f[17]}"
+confirm_pending="${f[18]}"
+cost_fmt="${f[19]}"
+cost_estimated="${f[20]}"
+term_width="${f[21]}"
 
-# Read agy settings once to avoid duplicating fields agy already renders:
+# Avoid duplicating fields agy already renders:
 # - stack_with_default: built-in status line renders model/effort, cycle_mode,
 #   and usageIndicators "quota" / "reset" (weekly).
 # - usageIndicators "context": rendered on the bottom prompt divider regardless
@@ -197,29 +257,21 @@ stacked=false
 hide_ctx_pct=false
 hide_weekly_pct=false
 hide_weekly_reset=false
-settings_file="${AGY_SETTINGS_FILE:-${HOME}/.gemini/antigravity-cli/settings.json}"
-if [ -r "$settings_file" ]; then
-  readarray -t cfg < <(jq -r '
-    (.usageIndicators | if type == "array" then . else [] end) as $ui
-    | [
-        (.statusLine.stack_with_default == true),
-        ($ui | index("context") != null),
-        ($ui | index("quota") != null),
-        ($ui | index("reset") != null)
-      ] | .[]
-  ' "$settings_file" 2>/dev/null)
-  if [ "${#cfg[@]}" -ge 4 ]; then
-    [ "${cfg[0]}" = "true" ] && stacked=true
-    [ "${cfg[1]}" = "true" ] && hide_ctx_pct=true
-    if [ "$stacked" = "true" ]; then
-      [ "${cfg[2]}" = "true" ] && hide_weekly_pct=true
-      [ "${cfg[3]}" = "true" ] && hide_weekly_reset=true
-    fi
-  fi
+[ "${f[22]}" = "true" ] && stacked=true
+[ "${f[23]}" = "true" ] && hide_ctx_pct=true
+if [ "$stacked" = "true" ]; then
+  [ "${f[24]}" = "true" ] && hide_weekly_pct=true
+  [ "${f[25]}" = "true" ] && hide_weekly_reset=true
 fi
 
+q_lines=("${f[@]:26}")
+
 dir=""
-[ -n "$cwd" ] && dir=$(basename "$cwd")
+if [ -n "$cwd" ]; then
+  dir="${cwd%/}"
+  dir="${dir##*/}"
+  [ -z "$dir" ] && dir="/"
+fi
 
 # Branch (or short detached HEAD) when in a git repo; otherwise fall back to
 # the folder name. Prefer payload vcs.branch/dirty, else fast git -C (-uno).
@@ -234,21 +286,22 @@ elif [ -n "$cwd" ] && { [ -z "$vcs_type" ] || [ "$vcs_type" = "git" ]; }; then
   if branch=$(git -C "$cwd" --no-optional-locks symbolic-ref --short -q HEAD 2>/dev/null); then
     git_branch="$branch"
     dirty=""
-    [ -n "$(git -C "$cwd" --no-optional-locks status --porcelain -uno 2>/dev/null | head -n 1)" ] \
-      && dirty="${YELLOW}*${RESET}"
+    IFS= read -r _dirty_line < <(git -C "$cwd" --no-optional-locks status --porcelain -uno 2>/dev/null)
+    [ -n "$_dirty_line" ] && dirty="${YELLOW}*${RESET}"
     git_label="${BOLD}${branch}${RESET}${dirty}"
   elif branch=$(git -C "$cwd" --no-optional-locks rev-parse --short HEAD 2>/dev/null); then
     dirty=""
-    [ -n "$(git -C "$cwd" --no-optional-locks status --porcelain -uno 2>/dev/null | head -n 1)" ] \
-      && dirty="${YELLOW}*${RESET}"
+    IFS= read -r _dirty_line < <(git -C "$cwd" --no-optional-locks status --porcelain -uno 2>/dev/null)
+    [ -n "$_dirty_line" ] && dirty="${YELLOW}*${RESET}"
     git_label="${BOLD}${branch}${RESET}${dirty}"
   fi
 fi
 
 # Open MR (!123 via glab) or PR (#123 via gh) for the current branch, shown as
 # a clickable OSC 8 link in the left group after cost (clear of Ghostty's
-# bottom-left URL preview overlay). Cached per (repo, branch) with stale-while-
-# revalidate so renders never block on network calls after the first lookup.
+# bottom-left URL preview overlay). Cached per (dir, branch) with stale-while-
+# revalidate and non-blocking cold fetch so renders never block on network or
+# extra git subprocesses.
 PR_CACHE_TTL=60
 pr_label=""
 pr_url=""
@@ -259,7 +312,7 @@ pr_remote_host() {
   u="${u%%/*}"
   u="${u#*@}"
   u="${u%%:*}"
-  printf '%s' "$u" | tr '[:upper:]' '[:lower:]'
+  printf '%s' "${u,,}"
 }
 
 pr_detect_forge() {
@@ -268,7 +321,7 @@ pr_detect_forge() {
   [ -z "$remote" ] && remote="origin"
   url=$(git -C "$dir_path" --no-optional-locks remote get-url "$remote" 2>/dev/null)
   if [ -z "$url" ]; then
-    remote=$(git -C "$dir_path" --no-optional-locks remote 2>/dev/null | head -n 1)
+    IFS= read -r remote < <(git -C "$dir_path" --no-optional-locks remote 2>/dev/null)
     [ -n "$remote" ] && url=$(git -C "$dir_path" --no-optional-locks remote get-url "$remote" 2>/dev/null)
   fi
   [ -z "$url" ] && return
@@ -321,57 +374,55 @@ pr_fetch() {
 }
 
 pr_resolve() {
-  local dir_path="$1" branch="$2" repo_root forge cache_dir cache_key cache_file lock_file
-  local now mtime lmtime age refresh val tmp
-
-  repo_root=$(git -C "$dir_path" --no-optional-locks rev-parse --show-toplevel 2>/dev/null) || return
-  [ -z "$repo_root" ] && return
-  forge=$(pr_detect_forge "$dir_path" "$branch")
-  [ -z "$forge" ] && return
+  local dir_path="$1" branch="$2" cache_dir cache_key cache_file lock_file
+  local ts lts age refresh=0 do_spawn=0
 
   cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/agy-statusline"
-  if ! mkdir -p "$cache_dir" 2>/dev/null || [ ! -w "$cache_dir" ]; then
-    cache_dir="/tmp/agy-statusline-$(id -u)"
-    mkdir -p "$cache_dir" 2>/dev/null || cache_dir=""
-  fi
-  if [ -z "$cache_dir" ] || [ ! -w "$cache_dir" ]; then
-    IFS=$'\t' read -r pr_label pr_url <<< "$(pr_fetch "$dir_path" "$forge" 2)"
-    return
+  if [ ! -d "$cache_dir" ] || [ ! -w "$cache_dir" ]; then
+    if ! mkdir -p "$cache_dir" 2>/dev/null || [ ! -w "$cache_dir" ]; then
+      cache_dir="/tmp/agy-statusline-${UID:-$(id -u)}"
+      [ -d "$cache_dir" ] || mkdir -p "$cache_dir" 2>/dev/null || return
+      [ -w "$cache_dir" ] || return
+    fi
   fi
 
-  cache_key=$(printf '%s\n%s' "$repo_root" "$branch" | sha256sum 2>/dev/null | cut -c1-16)
-  [ -z "$cache_key" ] && cache_key=$(printf '%s\n%s' "$repo_root" "$branch" | cksum | awk '{print $1 "-" $2}')
-  cache_file="${cache_dir}/pr2-${cache_key}"
+  cache_key="${dir_path}--${branch}"
+  cache_key="${cache_key//[^A-Za-z0-9._-]/_}"
+  if [ "${#cache_key}" -gt 180 ]; then
+    cache_key="${#dir_path}-${cache_key: -170}"
+  fi
+  cache_file="${cache_dir}/pr3-${cache_key}"
   lock_file="${cache_file}.lock"
 
   if [ -f "$cache_file" ]; then
-    IFS=$'\t' read -r pr_label pr_url < "$cache_file" || { pr_label=""; pr_url=""; }
-    mtime=$(stat -c %Y "$cache_file" 2>/dev/null || stat -f %m "$cache_file" 2>/dev/null || echo 0)
-    now=$(date +%s)
-    age=$(( now - mtime ))
-    if [ "$age" -ge "$PR_CACHE_TTL" ]; then
-      refresh=0
-      if [ ! -e "$lock_file" ]; then
-        refresh=1
-      else
-        lmtime=$(stat -c %Y "$lock_file" 2>/dev/null || stat -f %m "$lock_file" 2>/dev/null || echo 0)
-        [ $(( now - lmtime )) -ge 30 ] && refresh=1
-      fi
-      if [ "$refresh" -eq 1 ]; then
-        (
-          trap 'rm -f "$lock_file"' EXIT
-          : > "$lock_file"
-          val=$(pr_fetch "$dir_path" "$forge" 5)
-          tmp="${cache_file}.tmp.$$"
-          printf '%s\n' "$val" > "$tmp" && mv -f "$tmp" "$cache_file"
-        ) </dev/null >/dev/null 2>&1 &
-      fi
-    fi
+    IFS=$'\t' read -r ts pr_label pr_url < "$cache_file" || { ts=0; pr_label=""; pr_url=""; }
+    case "$ts" in ''|*[!0-9]*) ts=0 ;; esac
+    age=$(( NOW - ts ))
+    [ "$age" -ge "$PR_CACHE_TTL" ] && refresh=1
   else
-    val=$(pr_fetch "$dir_path" "$forge" 2)
-    IFS=$'\t' read -r pr_label pr_url <<< "$val"
-    tmp="${cache_file}.tmp.$$"
-    printf '%s\n' "$val" > "$tmp" 2>/dev/null && mv -f "$tmp" "$cache_file" 2>/dev/null || rm -f "$tmp"
+    refresh=1
+  fi
+
+  if [ "$refresh" -eq 1 ]; then
+    if [ ! -f "$lock_file" ]; then
+      do_spawn=1
+    else
+      IFS= read -r lts < "$lock_file" 2>/dev/null || lts=0
+      case "$lts" in ''|*[!0-9]*) lts=0 ;; esac
+      [ $(( NOW - lts )) -ge 30 ] && do_spawn=1
+    fi
+    if [ "$do_spawn" -eq 1 ]; then
+      printf '%s\n' "$NOW" > "$lock_file" 2>/dev/null || return
+      (
+        trap 'rm -f "$lock_file"' EXIT
+        forge=$(pr_detect_forge "$dir_path" "$branch")
+        val=""
+        [ -n "$forge" ] && val=$(pr_fetch "$dir_path" "$forge" 5)
+        printf -v done_ts '%(%s)T' -1
+        tmp="${cache_file}.tmp.$$"
+        printf '%s\t%s\n' "$done_ts" "$val" > "$tmp" && mv -f "$tmp" "$cache_file"
+      ) </dev/null >/dev/null 2>&1 &
+    fi
   fi
 }
 
@@ -381,11 +432,11 @@ if [ -n "$git_branch" ] && [ "$git_branch" != "HEAD" ] \
 fi
 
 # Strip trailing effort suffix from agy display_name (e.g. "Gemini 4 Neon (High)")
-# so we can render it once; $model is also used below for quota bucket matching.
-effort_lc=$(printf '%s' "$effort" | tr '[:upper:]' '[:lower:]')
+# so we can render it once.
+effort_lc="${effort,,}"
 if [ -n "$model" ] && [[ "$model" =~ ^(.*)[[:space:]]\(([Ll]ow|[Mm]edium|[Hh]igh|[Xx][Hh]igh|[Ee]xtra|[Mm]ax)\)$ ]]; then
   model="${BASH_REMATCH[1]}"
-  [ -z "$effort_lc" ] && effort_lc=$(printf '%s' "${BASH_REMATCH[2]}" | tr '[:upper:]' '[:lower:]')
+  [ -z "$effort_lc" ] && effort_lc="${BASH_REMATCH[2],,}"
 fi
 
 # Consistent slot between folder/MR and context:
@@ -414,9 +465,9 @@ else
   if [ -n "$model" ]; then
     model_str="$model"
     if [ -n "$effort_lc" ]; then
-      ecol=$(color_for_effort "$effort_lc")
-      if [ -n "$ecol" ]; then
-        model_str="${model_str} (${ecol}${effort_lc}${RESET})"
+      color_for_effort "$effort_lc"
+      if [ -n "$_ecol" ]; then
+        model_str="${model_str} (${_ecol}${effort_lc}${RESET})"
       else
         model_str="${model_str} (${effort_lc})"
       fi
@@ -433,8 +484,6 @@ fi
 # exceeds_200k_tokens. Token count: green normally, yellow above 200k, red when
 # close to the auto-compaction ceiling (used_percentage >= 80).
 ctx_out=""
-ctx_used=$(fmt_tokens "$ctx_total_raw")
-ctx_pct=$(to_int "$used_pct")
 if [ -n "$ctx_pct" ] && [ "$ctx_pct" -ge 80 ] 2>/dev/null; then
   tok_col="$RED"
 elif [ "$exceeds" = "true" ]; then
@@ -448,8 +497,9 @@ if [ "$hide_ctx_pct" = "true" ]; then
   fi
 else
   if [ -n "$ctx_pct" ]; then
-    col=$(color_for_pct "$ctx_pct")
-    ctx_out="${ICON_CTX} [${col}$(bar_for_pct "$ctx_pct")${RESET}] ${col}${ctx_pct}%${RESET}"
+    color_for_pct "$ctx_pct"
+    bar_for_pct "$ctx_pct"
+    ctx_out="${ICON_CTX} [${_col}${_bar}${RESET}] ${_col}${ctx_pct}%${RESET}"
     if [ "$exceeds" = "true" ] || [ -n "$ctx_used" ]; then
       ctx_out="${ctx_out}·${tok_col}${ctx_used:->200k}${RESET}"
     fi
@@ -458,30 +508,19 @@ fi
 
 # Last-turn prompt cache hit ratio: >=70% green, 40-69% yellow, <40% red.
 cache_out=""
-case "${ctx_in_raw}${cache_read_raw}" in ''|*[!0-9]*) ;; *)
-  if [ "$ctx_in_raw" -gt 0 ] && [ "$cache_read_raw" -gt 0 ]; then
-    hit=$(awk -v r="$cache_read_raw" -v t="$ctx_in_raw" 'BEGIN{ printf "%.0f", (r / t) * 100 }')
-    if   [ "$hit" -ge 70 ] 2>/dev/null; then ccol="$GREEN"
-    elif [ "$hit" -ge 40 ] 2>/dev/null; then ccol="$YELLOW"
-    else ccol="$RED"
-    fi
-    cache_out="${ICON_CACHE} ${ccol}${hit}%${RESET}"
-  fi ;;
-esac
+if [ -n "$cache_hit" ]; then
+  if   [ "$cache_hit" -ge 70 ] 2>/dev/null; then ccol="$GREEN"
+  elif [ "$cache_hit" -ge 40 ] 2>/dev/null; then ccol="$YELLOW"
+  else ccol="$RED"
+  fi
+  cache_out="${ICON_CACHE} ${ccol}${cache_hit}%${RESET}"
+fi
 
 # Session spend in USD (hidden when absent or zero).
 cost_out=""
-if [ -n "$cost_usd" ]; then
-  cost_fmt=$(awk -v c="$cost_usd" 'BEGIN{
-    if (c ~ /^[0-9.]+$/ && c + 0 > 0) {
-      if (c + 0 < 0.01) printf "$%.3f", c;
-      else printf "$%.2f", c;
-    }
-  }')
-  if [ -n "$cost_fmt" ]; then
-    [ "$cost_estimated" = "true" ] && cost_fmt="~${cost_fmt}"
-    cost_out="$cost_fmt"
-  fi
+if [ -n "$cost_fmt" ]; then
+  [ "$cost_estimated" = "true" ] && cost_fmt="~${cost_fmt}"
+  cost_out="$cost_fmt"
 fi
 
 # Actionable agy state badges (silent when idle). Agent state is tracked
@@ -514,32 +553,6 @@ done
 # Right group: agy .quota buckets -> "<hourglass> 18% (14:30) | <calendar> 6% (Mon 07:50)".
 # Converts remaining_fraction (0..1 remaining) into used % so colour severity
 # matches Claude's statusline (<50% green, 50-79% yellow, >=80% red).
-readarray -t q_lines < <(printf '%s' "$input" | jq -r --arg m "$model" '
-  (.quota // {}) | to_entries
-  | map(select((.value | type) == "object" and (.value.disabled != true)))
-  | map({
-      k: .key,
-      rem: .value.remaining_fraction,
-      amt: .value.remaining_amount,
-      rt: (.value.reset_time // ""),
-      rs: (.value.reset_in_seconds // 0),
-      weekly: ((.key | test("week|7d"; "i")) or ((.value.reset_in_seconds // 0) > 86400)),
-      used: (if (.value.remaining_fraction | type) == "number"
-             then ((1 - .value.remaining_fraction) * 100)
-             else -1 end)
-    })
-  | if length > 2 then
-      ($m | ascii_downcase) as $ml
-      | (map(select(.weekly or ((.k | ascii_downcase | split("-")[0]) as $p | ($p != "") and ($ml | contains($p)))))) as $matched
-      | (if ($matched | length) > 0 then $matched else . end)
-      | sort_by([.weekly, (-.used)]) | .[0:2]
-    else
-      sort_by([.weekly, .k])
-    end
-  | .[]
-  | "\(.k)\u001f\(if .weekly then 1 else 0 end)\u001f\(.used)\u001f\(.amt // "")\u001f\(.rt)\u001f\(.rs)"
-' 2>/dev/null)
-
 short_count=0
 week_count=0
 for line in "${q_lines[@]}"; do
@@ -551,7 +564,7 @@ done
 right=()
 for line in "${q_lines[@]}"; do
   [ -z "$line" ] && continue
-  IFS=$'\x1f' read -r q_key q_wk q_used q_amt q_rt q_rs <<< "$line"
+  IFS=$'\x1f' read -r q_key q_wk q_used q_amt q_rt q_rs q_ep <<< "$line"
   if [ "$q_wk" = "1" ]; then
     icon="$ICON_7D"
     need_label=$(( week_count > 1 ))
@@ -577,9 +590,8 @@ for line in "${q_lines[@]}"; do
   pct_part=""
   if [ "$show_pct" = "true" ]; then
     if [ -n "$q_used" ] && [ "$q_used" != "-1" ]; then
-      pct=$(awk -v u="$q_used" 'BEGIN{ p=int(u + 0.5); if(p<0) p=0; if(p>100) p=100; printf "%d", p }')
-      col=$(color_for_pct "$pct")
-      pct_part="${col}${pct}%${RESET}"
+      color_for_pct "$q_used"
+      pct_part="${_col}${q_used}%${RESET}"
     elif [ -n "$q_amt" ]; then
       pct_part="${q_amt}"
     else
@@ -589,8 +601,9 @@ for line in "${q_lines[@]}"; do
 
   reset_at=""
   if [ "$show_reset" = "true" ]; then
-    reset_ts=$(parse_reset_ts "$q_rt" "$q_rs")
-    reset_at=$(fmt_reset "$reset_ts")
+    parse_reset_ts "$q_rt" "$q_rs" "$q_ep"
+    fmt_reset "$_reset_ts"
+    reset_at="$_reset_at"
   fi
 
   if [ -n "$pct_part" ] && [ -n "$reset_at" ]; then
@@ -637,19 +650,27 @@ join() {
   for p in "$@"; do
     if [ -z "$out" ]; then out="$p"; else out="${out} | ${p}"; fi
   done
-  printf '%s' "$out"
+  _joined="$out"
 }
 
-# Display width in terminal cells: strip ANSI SGR and OSC escapes, then count
-# characters (all Nerd Font icons are single-width cells).
+# Display width in terminal cells: strip ANSI SGR and OSC escapes in pure Bash,
+# then count UTF-8 characters (all Nerd Font icons are single-width cells).
 vis_width() {
-  local s
-  s=$(printf '%s' "$1" | sed -E $'s/\033\\][^\033\007]*(\033\\\\|\007)//g; s/\033\\[[0-9;]*m//g')
-  LC_ALL=C.UTF-8 bash -c 'printf %s "${#1}"' _ "$s"
+  local s="$1"
+  local re_osc=$'\033\\][^\033\007]*(\033\\\\|\007)'
+  local re_sgr=$'\033\\[[0-9;]*m'
+  while [[ "$s" =~ $re_osc ]]; do
+    s="${s//"${BASH_REMATCH[0]}"/}"
+  done
+  while [[ "$s" =~ $re_sgr ]]; do
+    s="${s//"${BASH_REMATCH[0]}"/}"
+  done
+  local LC_ALL=C.UTF-8
+  _vis_w="${#s}"
 }
 
-l=$(join "${left[@]}")
-r=$(join "${right[@]}")
+join "${left[@]}"; l="$_joined"
+join "${right[@]}"; r="$_joined"
 
 MARGIN=0
 case "$term_width" in ''|*[!0-9]*|0) term_width="${COLUMNS:-0}" ;; esac
@@ -660,9 +681,12 @@ if [ -z "$r" ]; then
 elif [ -z "$l" ]; then
   out="$r"
 else
-  gap=$(( width - $(vis_width "$l") - $(vis_width "$r") ))
+  vis_width "$l"; lw="$_vis_w"
+  vis_width "$r"; rw="$_vis_w"
+  gap=$(( width - lw - rw ))
   if [ "$gap" -ge 3 ]; then
-    out="${l}$(printf '%*s' "$gap" '')${r}"
+    printf -v pad '%*s' "$gap" ''
+    out="${l}${pad}${r}"
   else
     out="${l} | ${r}"
   fi
