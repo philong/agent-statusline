@@ -20,10 +20,11 @@ Written for Linux with GNU coreutils.
 
 ## Claude Code
 
-1. From this repository, copy the script:
+1. From this repository, copy the script and make it executable:
 
    ```sh
    cp claude/statusline.sh ~/.claude/statusline.sh
+   chmod +x ~/.claude/statusline.sh
    ```
 
    To get updates with `git pull`, symlink instead. Keep the clone where it is, or the link breaks:
@@ -38,10 +39,12 @@ Written for Linux with GNU coreutils.
    {
      "statusLine": {
        "type": "command",
-       "command": "bash ~/.claude/statusline.sh"
+       "command": "exec ~/.claude/statusline.sh"
      }
    }
    ```
+
+   `exec` replaces the wrapper `sh` process with the script so a cancellation or timeout kill terminates the script directly instead of leaving it orphaned.
 
 ## Antigravity CLI
 
@@ -64,14 +67,16 @@ Written for Linux with GNU coreutils.
    {
      "statusLine": {
        "type": "command",
-       "command": "~/.gemini/antigravity-cli/statusline.sh"
+       "command": "exec ~/.gemini/antigravity-cli/statusline.sh"
      },
      "title": {
        "type": "command",
-       "command": "~/.gemini/antigravity-cli/title.sh"
+       "command": "exec ~/.gemini/antigravity-cli/title.sh"
      }
    }
    ```
+
+   `exec` replaces the wrapper `sh` process with the script so a timeout kill terminates the script directly instead of leaving it orphaned.
 
 To keep the built-in status line as well, set `"stack_with_default": true` inside `statusLine`. The script then leaves out the fields the built-in line already shows.
 
@@ -83,7 +88,7 @@ Pipe a sample payload into a script:
 
 ```sh
 echo '{"workspace":{"current_dir":"'"$PWD"'"},"model":{"display_name":"Test model"},"context_window":{"used_percentage":42}}' \
-  | bash claude/statusline.sh
+  | ./claude/statusline.sh
 ```
 
 You should see the folder, the model, and a context bar at 42%. If icons appear as boxes, your terminal is not using a Nerd Font.
