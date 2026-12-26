@@ -26,7 +26,6 @@ RESET=$'\033[0m'
 # Single-width Nerd Font glyphs, same set as the agy status line. Codepoints are
 # noted because most editors and diffs show these as blanks. Needs a Nerd Font.
 ICON_DIR=''    # U+F413 oct-file_directory
-ICON_MODEL='󱙺'  # U+F167A md-robot_outline
 ICON_CTX=''    # U+F4BC oct-cpu
 ICON_5H=''     # U+F4E3 oct-hourglass
 ICON_7D=''     # U+F455 oct-calendar
@@ -231,10 +230,10 @@ if [ -n "$cwd" ]; then
   fi
 fi
 
-# "<robot> Opus 5.5 (high)". Effort is absent on models without it; drop the suffix.
+# "Opus 5.5 (high)". Effort is absent on models without it; drop the suffix.
 model_out=""
 if [ -n "$model" ]; then
-  model_out="${ICON_MODEL} ${model}"
+  model_out="${model}"
   # Parens stay neutral; only the level word carries the colour.
   if [ -n "$effort" ]; then
     color_for_effort "$effort"
