@@ -28,7 +28,6 @@ OSC8_ST=$'\033\\'
 ICON_DIR=''
 ICON_BRANCH=''
 ICON_PR=''
-ICON_MODEL='󱙺'
 ICON_CTX=''
 ICON_5H=''
 ICON_7D=''
@@ -86,10 +85,10 @@ fmt_reset() {
   fi
 }
 
-# Parse ISO-8601 (pre-parsed by jq when UTC) or epoch string to epoch seconds;
-# fallback to date -d for non-UTC offsets, then now + offset.
+# Parse ISO-8601 (pre-parsed by jq, including UTC and numeric offsets) or epoch
+# string to epoch seconds; fallback to date -d, then now + offset.
 parse_reset_ts() {
-  local iso="$1" secs="$2" ep="$3" ts="$3"
+  local iso="$1" secs="$2" ts="$3"
   _reset_ts=""
   if [ -z "$ts" ] && [ -n "$iso" ]; then
     case "$iso" in
@@ -116,7 +115,7 @@ fi
 
 # Single jq pass for all scalar fields, settings flags, formatted metrics, and
 # quota buckets (replaces 3 jq calls + 5 awk calls).
-readarray -t f < <(printf '%s' "$input" | jq -r --arg cfg_raw "$settings_raw" '
+readarray -t f < <(jq -r --arg cfg_raw "$settings_raw" '
   def clean: tostring | gsub("[\r\n]"; " ");
   def round_int:
     if (type == "number") then (if . >= 0 then (. + 0.5 | floor) else (. - 0.5 | ceil) end)
@@ -144,68 +143,79 @@ readarray -t f < <(printf '%s' "$input" | jq -r --arg cfg_raw "$settings_raw" '
   def parse_iso:
     if (type == "string" and length > 0) then
       if test("^[0-9]+$") then .
-      else ((sub("\\.[0-9]+"; "") | fromdateiso8601?) // "") end
+      else (
+        sub("\\.[0-9]+"; "")
+        | if test("[zZ]$") then ((sub("[zZ]$"; "Z") | fromdateiso8601?) // "")
+          elif test("[+-][0-9]{2}:?[0-9]{2}$") then
+            (capture("^(?<base>.+)(?<sign>[+-])(?<hh>[0-9]{2}):?(?<mm>[0-9]{2})$")
+             | ((.base + "Z") | fromdateiso8601?) as $t
+             | if $t == null then ""
+               else ($t + ((if .sign == "+" then -1 else 1 end) * ((.hh | tonumber) * 3600 + (.mm | tonumber) * 60)))
+               end)
+          else "" end
+      ) end
     elif (type == "number") then (floor | tostring)
     else "" end;
 
-  ($cfg_raw | fromjson? // {}) as $cfg
-  | ($cfg.usageIndicators | if type == "array" then . else [] end) as $ui
-  | (.model.display_name // .model.id // "") as $raw_model
-  | ($raw_model | sub(" \\((low|medium|high|xhigh|extra|max)\\)$"; ""; "i")) as $m
-  | (if (.context_window.current_usage | type) == "object"
-     then (.context_window.current_usage.input_tokens // 0)
-        + (.context_window.current_usage.cache_creation_input_tokens // 0)
-        + (.context_window.current_usage.cache_read_input_tokens // 0)
+  (($cfg_raw | fromjson? | objects) // {}) as $cfg
+  | ($cfg.usageIndicators? | if type == "array" then . else [] end) as $ui
+  | (.model.display_name? // .model.id? // "") as $raw_model
+  | ($raw_model | tostring | sub(" \\((low|medium|high|xhigh|extra|max)\\)$"; ""; "i")) as $m
+  | (.context_window.current_usage? | if type == "object" then . else null end) as $cu
+  | (if $cu != null
+     then (($cu.input_tokens? | numbers) // 0)
+        + (($cu.cache_creation_input_tokens? | numbers) // 0)
+        + (($cu.cache_read_input_tokens? | numbers) // 0)
      else null end) as $ctx_in
   | (if $ctx_in != null
-     then $ctx_in + (.context_window.current_usage.output_tokens // 0)
+     then $ctx_in + (($cu.output_tokens? | numbers) // 0)
      else null end) as $ctx_tot
   | (if $ctx_in != null
-     then (.context_window.current_usage.cache_read_input_tokens // 0)
+     then (($cu.cache_read_input_tokens? | numbers) // 0)
      else null end) as $cache_read
   | (
       [
-        (.workspace.current_dir // .cwd // ""),
-        (.vcs.type // ""),
-        (.vcs.branch // ""),
-        (if (.vcs | type) == "object" and (.vcs | has("dirty")) then .vcs.dirty else "" end),
+        (.workspace.current_dir? // .cwd? // ""),
+        (.vcs.type? // ""),
+        (.vcs.branch? // ""),
+        (if (.vcs? | type) == "object" and (.vcs | has("dirty")) then .vcs.dirty else "" end),
         $raw_model,
-        (.model.effort // ""),
-        (.context_window.used_percentage | round_int),
-        (.exceeds_200k_tokens // false),
+        (.model.effort? // ""),
+        ((.context_window.used_percentage? // null) | round_int),
+        (.exceeds_200k_tokens? // false),
         ($ctx_tot | fmt_tok),
         (if ($ctx_in != null and $ctx_in > 0 and $cache_read != null and $cache_read > 0)
          then (($cache_read / $ctx_in * 100) | round_int) else "" end),
-        (.agent_state // ""),
-        (.cycle_mode // ""),
-        (if (.sandbox | type) == "object" and (.sandbox | has("enabled")) then .sandbox.enabled else "" end),
-        (.vim.mode // ""),
-        (if (.subagents | type) == "array"
-         then ([.subagents[] | select(.status == "running")] | length)
+        (.agent_state? // ""),
+        (.cycle_mode? // ""),
+        (if (.sandbox? | type) == "object" and (.sandbox | has("enabled")) then .sandbox.enabled else "" end),
+        (.vim.mode? // ""),
+        (if (.subagents? | type) == "array"
+         then ([.subagents[] | select((type == "object") and .status == "running")] | length)
          else 0 end),
-        (.task_count // 0),
-        (.artifact_count // 0),
-        (.pending_input_count // 0),
-        (.tool_confirmation_pending // false),
-        (.cost.total_usd | fmt_cost),
-        (.cost.estimated // false),
-        (.terminal_width // 0),
-        ($cfg.statusLine.stack_with_default == true),
+        (.task_count? // 0),
+        (.artifact_count? // 0),
+        (.pending_input_count? // 0),
+        (.tool_confirmation_pending? // false),
+        ((.cost.total_usd? // null) | fmt_cost),
+        (.cost.estimated? // false),
+        (.terminal_width? // 0),
+        (($cfg.statusLine.stack_with_default? // false) == true),
         ($ui | index("context") != null),
         ($ui | index("quota") != null),
         ($ui | index("reset") != null)
       ] | .[] | clean
     ),
     (
-      (.quota // {}) | to_entries
+      ((.quota? | objects) // {}) | to_entries
       | map(select((.value | type) == "object" and (.value.disabled != true)))
       | map({
           k: .key,
           amt: (.value.remaining_amount // ""),
           rt: (.value.reset_time // ""),
-          rt_ep: (.value.reset_time | parse_iso),
-          rs: (.value.reset_in_seconds // 0),
-          weekly: ((.key | test("week|7d"; "i")) or ((.value.reset_in_seconds // 0) > 86400)),
+          rt_ep: ((.value.reset_time // null) | parse_iso),
+          rs: ((.value.reset_in_seconds | numbers) // 0),
+          weekly: ((.key | test("week|7d"; "i")) or (((.value.reset_in_seconds | numbers) // 0) > 86400)),
           used: (if (.value.remaining_fraction | type) == "number"
                  then (((1 - .value.remaining_fraction) * 100 + 0.5) | floor | if . < 0 then 0 elif . > 100 then 100 else . end)
                  else -1 end)
@@ -221,7 +231,7 @@ readarray -t f < <(printf '%s' "$input" | jq -r --arg cfg_raw "$settings_raw" '
       | .[]
       | "\(.k)\u001f\(if .weekly then 1 else 0 end)\u001f\(.used)\u001f\(.amt)\u001f\(.rt)\u001f\(.rs)\u001f\(.rt_ep)"
     )
-' 2>/dev/null)
+' <<< "$input" 2>/dev/null)
 
 [ "${#f[@]}" -lt 26 ] && exit 0
 
@@ -273,8 +283,22 @@ if [ -n "$cwd" ]; then
   [ -z "$dir" ] && dir="/"
 fi
 
+git_dirty_mark() {
+  local dir_path="$1" out rc
+  _dirty=""
+  out=$(timeout 0.5 git -C "$dir_path" --no-optional-locks status --porcelain -uno 2>/dev/null)
+  rc=$?
+  if [ "$rc" -eq 124 ]; then
+    _dirty="${YELLOW}?${RESET}"
+  elif [ "$rc" -eq 0 ] && [ -n "$out" ]; then
+    _dirty="${YELLOW}*${RESET}"
+  fi
+}
+
 # Branch (or short detached HEAD) when in a git repo; otherwise fall back to
-# the folder name. Prefer payload vcs.branch/dirty, else fast git -C (-uno).
+# the folder name. Prefer payload vcs.branch/dirty, else fast .git/HEAD read
+# (only when owned by us and not a reftable placeholder) and bounded git
+# fallback so large repos or slow mounts cannot stall renders.
 git_label=""
 git_branch=""
 if [ -n "$vcs_branch" ]; then
@@ -283,17 +307,26 @@ if [ -n "$vcs_branch" ]; then
   [ "$vcs_dirty" = "true" ] && dirty="${YELLOW}*${RESET}"
   git_label="${BOLD}${vcs_branch}${RESET}${dirty}"
 elif [ -n "$cwd" ] && { [ -z "$vcs_type" ] || [ "$vcs_type" = "git" ]; }; then
-  if branch=$(git -C "$cwd" --no-optional-locks symbolic-ref --short -q HEAD 2>/dev/null); then
-    git_branch="$branch"
-    dirty=""
-    IFS= read -r _dirty_line < <(git -C "$cwd" --no-optional-locks status --porcelain -uno 2>/dev/null)
-    [ -n "$_dirty_line" ] && dirty="${YELLOW}*${RESET}"
-    git_label="${BOLD}${branch}${RESET}${dirty}"
-  elif branch=$(git -C "$cwd" --no-optional-locks rev-parse --short HEAD 2>/dev/null); then
-    dirty=""
-    IFS= read -r _dirty_line < <(git -C "$cwd" --no-optional-locks status --porcelain -uno 2>/dev/null)
-    [ -n "$_dirty_line" ] && dirty="${YELLOW}*${RESET}"
-    git_label="${BOLD}${branch}${RESET}${dirty}"
+  branch=""
+  if [ -O "${cwd}/.git" ] && [ -f "${cwd}/.git/HEAD" ] \
+      && IFS= read -r _head_line < "${cwd}/.git/HEAD" 2>/dev/null \
+      && [[ "$_head_line" == "ref: refs/heads/"* ]]; then
+    _cand="${_head_line#ref: refs/heads/}"
+    if [ -n "$_cand" ] && [ "$_cand" != ".invalid" ]; then
+      branch="$_cand"
+      git_branch="$branch"
+    fi
+  fi
+  if [ -z "$branch" ]; then
+    if branch=$(timeout 0.5 git -C "$cwd" --no-optional-locks symbolic-ref --short -q HEAD 2>/dev/null); then
+      git_branch="$branch"
+    else
+      branch=$(timeout 0.5 git -C "$cwd" --no-optional-locks rev-parse --short HEAD 2>/dev/null) || branch=""
+    fi
+  fi
+  if [ -n "$branch" ]; then
+    git_dirty_mark "$cwd"
+    git_label="${BOLD}${branch}${RESET}${_dirty}"
   fi
 fi
 
@@ -328,6 +361,7 @@ pr_detect_forge() {
 
   host=$(pr_remote_host "$url")
   [ -z "$host" ] && return
+  # shellcheck disable=SC2016
   host_re=$(printf '%s' "$host" | sed 's/[.[\*^$()+?{|]/\\&/g')
 
   gh_cfg="${XDG_CONFIG_HOME:-$HOME/.config}/gh/hosts.yml"
@@ -375,7 +409,7 @@ pr_fetch() {
 
 pr_resolve() {
   local dir_path="$1" branch="$2" cache_dir cache_key cache_file lock_file
-  local ts lts age refresh=0 do_spawn=0
+  local ts age refresh=0
 
   cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/agy-statusline"
   if [ ! -d "$cache_dir" ] || [ ! -w "$cache_dir" ]; then
@@ -404,25 +438,17 @@ pr_resolve() {
   fi
 
   if [ "$refresh" -eq 1 ]; then
-    if [ ! -f "$lock_file" ]; then
-      do_spawn=1
-    else
-      IFS= read -r lts < "$lock_file" 2>/dev/null || lts=0
-      case "$lts" in ''|*[!0-9]*) lts=0 ;; esac
-      [ $(( NOW - lts )) -ge 30 ] && do_spawn=1
-    fi
-    if [ "$do_spawn" -eq 1 ]; then
-      printf '%s\n' "$NOW" > "$lock_file" 2>/dev/null || return
-      (
-        trap 'rm -f "$lock_file"' EXIT
-        forge=$(pr_detect_forge "$dir_path" "$branch")
-        val=""
-        [ -n "$forge" ] && val=$(pr_fetch "$dir_path" "$forge" 5)
-        printf -v done_ts '%(%s)T' -1
-        tmp="${cache_file}.tmp.$$"
-        printf '%s\t%s\n' "$done_ts" "$val" > "$tmp" && mv -f "$tmp" "$cache_file"
-      ) </dev/null >/dev/null 2>&1 &
-    fi
+    (
+      exec 9>"$lock_file" 2>/dev/null || exit 0
+      flock -n 9 || exit 0
+      tmp="${cache_file}.tmp.${BASHPID:-$$}"
+      trap 'rm -f "$tmp"' EXIT
+      forge=$(pr_detect_forge "$dir_path" "$branch")
+      val=""
+      [ -n "$forge" ] && val=$(pr_fetch "$dir_path" "$forge" 5)
+      printf -v done_ts '%(%s)T' -1
+      printf '%s\t%s\n' "$done_ts" "$val" > "$tmp" && mv -f "$tmp" "$cache_file"
+    ) </dev/null >/dev/null 2>&1 &
   fi
 }
 

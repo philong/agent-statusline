@@ -2,18 +2,19 @@
 # Antigravity CLI (agy) dynamic terminal window/tab title.
 # Plain text single line only (agy strips ANSI/control characters).
 
+export LC_ALL=C.UTF-8
 IFS= read -r -d '' input || true
 [ -z "$input" ] && exit 0
 
-readarray -t f < <(printf '%s' "$input" | jq -r '
+readarray -t f < <(jq -r '
   def clean: tostring | gsub("[\r\n\t]"; " ");
   [
-    (.workspace.current_dir // .cwd // ""),
-    (.agent_state // "idle"),
-    (.tool_confirmation_pending // false),
-    (.conversation_title // "")
+    (.workspace.current_dir? // .cwd? // ""),
+    (.agent_state? // "idle"),
+    (.tool_confirmation_pending? // false),
+    (.conversation_title? // "")
   ] | .[] | clean
-' 2>/dev/null)
+' <<< "$input" 2>/dev/null)
 
 [ "${#f[@]}" -lt 4 ] && exit 0
 
